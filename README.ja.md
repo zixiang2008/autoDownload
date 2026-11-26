@@ -40,7 +40,8 @@ Telegram / LINE / WeChat のグループで YouTube・Bilibili・ニュースサ
 - ❌ **失敗ログ + ワンタップ再試行**：メタ情報取得失敗とダウンロード例外の両方を JSON に永続化し、再起動後も保持。`🔁 すべて再実行` で1件ずつ再試行し、成功したものは自動削除
 - 🔎 **未完了のスキャン**：`*.part` / `*.ytdl` を走査し、ファイル名の 11 文字動画 ID から YouTube URL を復元して再試行リストに追加（レジューム対応）
 - 📝 **字幕 429 フォールバック**：字幕がレート制限された場合は字幕なしで再試行し、動画自体は完了（メッセージに「字幕なし」を追記）
-- 🧩 **IM 非依存**：コアの `process_one(url, forced, send)` は `send` コールバックだけに依存
+- 📤 **ファイル返送（任意）**：ダウンロード後に Bot からファイルをチャットへ返送できます。`off`（既定）/ `ask`（完了時にボタン）/ `always`（自動返送）、メッセージ先頭の `发回` で1回だけ有効化。上限（既定 45 MB）超えは NAS で取得するよう案内
+- 🧩 **IM 非依存**：コアの `process_one(url, forced, send, send_back=None, upload=None)` は `send` と任意の `upload` コールバックだけに依存
 - 🔒 **単一インスタンスロック**：fcntl ロックで複数プロセスの同時 `getUpdates`（409 Conflict / 一覧が空）を防止
 - 🗂 **メニュー UI**：メイン / ファイル / 統計メニュー、ボタンとコマンドの両対応
 
@@ -74,6 +75,13 @@ Telegram / LINE / WeChat のグループで YouTube・Bilibili・ニュースサ
             │   ├─ language/   (YouTube)          │
             │   └─ youturb/    (その他リンク)     │
             └────────────────────────────────────┘
+                          │
+                          │ upload(path, caption)（任意）
+                          ▼
+                 ┌────────────────────────┐
+                 │ IM への返送：          │
+                 │ send_video / document  │
+                 └────────────────────────┘
 ```
 
 ---
@@ -83,7 +91,7 @@ Telegram / LINE / WeChat のグループで YouTube・Bilibili・ニュースサ
 ```
 autoDownload/
 ├── bot.py                 # メインプログラム（Telegram 実装 + コアエンジン）
-├── verify_all.py          # 60 項目の E2E 検証スクリプト
+├── verify_all.py          # 77 項目の E2E 検証スクリプト（返送ロジック 17 項目含む）
 ├── install.sh             # インストーラ
 ├── restart.sh             # 安全な再起動（本物の python プロセスのみ停止）
 ├── yt-tg-bot.service      # systemd ユニット
@@ -128,6 +136,11 @@ ADMIN_IDS=          # 空 = 全員可、または Telegram ユーザー ID を�
 MAX_CONCURRENT=2
 FAILED_STORE=/opt/yt-tg-bot/failed.json
 LOCK_FILE=/run/yt-tg-bot.lock
+LOG_FILE=/var/log/yt-tg-bot.log
+# ファイル返送：off=無効（既定）/ ask=完了時にボタン / always=自動返送
+SEND_BACK_MODE=off
+# 1 ファイルあたりの上限 MB（Bot API 上限 50、既定 45、0=無制限）
+SEND_BACK_MAX_MB=45
 ```
 
 ### 4. 起動
@@ -147,6 +160,7 @@ systemctl start yt-tg-bot
 https://www.youtube.com/watch?v=xxxx
 指定 https://www.youtube.com/watch?v=yyyy   # youturb 固定
 language https://example.com/video.mp4       # language 固定
+发回 https://www.youtube.com/watch?v=zzzz    # ダウンロード後に Bot がファイルを返送
 ```
 
 ---
@@ -163,10 +177,11 @@ language https://example.com/video.mp4       # language 固定
 | `/retry` | 失敗をすべて再試行 |
 | `/clearfailed` | 失敗記録を消去 |
 | `/scan` | 未完了ダウンロードをスキャン |
+| `/sendback` `/get` | 最近のファイルを一覧し、ボタンで返送。`/sendback キーワード` でファイル名検索 |
 | `/sys` | システム状態 |
 | `/help` | ヘルプ |
 
-メニューボタン：`📊 統計` `📁 ファイル` `📥 ダウンロード中` `❌ 失敗` `⚙️ システム` `📥 使い方` `❓ ヘルプ`
+メニューボタン：`📊 統計` `📁 ファイル` `📥 ダウンロード中` `❌ 失敗` `📤 返送` `⚙️ システム` `📥 使い方` `❓ ヘルプ`
 
 ---
 
@@ -179,6 +194,24 @@ language https://example.com/video.mp4       # language 固定
 | 先頭に `指定` | `youturb` 固定 |
 | 先頭に `language` / `语言` | `language` 固定 |
 | 先頭に `youturb` / `youtube` / `yt` | `youturb` 固定 |
+| 先頭に `发回` / `回伝` / `sendback` | このメッセージだけ返送を強制（振り分け前置きと併用可） |
+| 先頭に `不发回` / `不回伝` / `nosend` | このメッセージだけ返送を無効化（`always` より優先） |
+
+---
+
+## ファイル返送（任意）
+
+ファイルは引き続き NAS に保存され、"返送" は**追加で** Bot から現在のチャットへファイルを送るだけです。スマホで確認・転送するのに便利で、NAS アーカイブの代わりではありません。
+
+- **3 モード**（`SEND_BACK_MODE`、既定 `off`）：
+  - `off`：自動返送なし（従来どおり）。`发回` を付けた時だけ返送。
+  - `ask`：ダウンロード成功後、**📤 返送** ボタン付きメッセージを送り、タップされた時だけアップロード。
+  - `always`：ダウンロード後に自動でチャットへアップロード。
+- **個別指定**：`发回` / `回伝` / `sendback` で強制 ON、`不发回` / `不回伝` / `nosend` で強制 OFF。例：`发回 指定 <YouTube URL>` = youturb に保存して返送。
+- **既存ファイルの手動返送**：`/sendback`（またはメニュー **📤 返送**）で直近 10 件をボタン表示。`/sendback キーワード` でファイル名をあいまい検索し、最新の一致ファイルを返送。
+- **サイズ上限**：Telegram Bot API の上限は 1 ファイル 50 MB、既定は余裕を見て 45 MB（`SEND_BACK_MAX_MB`）。超過時はアップロードせず NAS で取得するよう案内。`send_video` が失敗すると `send_document` にフォールバック。
+- **安全性**：ボタンのトークンはランダムで `chat_id` に紐付き、1 時間で失効。別のチャットから同じボタンを押しても拒否されます。
+- **スキップ済み（重複）ファイル**：明示的な `发回` なら再ダウンロードせず、既存ファイルをそのまま返送します。
 
 ---
 
@@ -187,10 +220,13 @@ language https://example.com/video.mp4       # language 固定
 コア関数のシグネチャ：
 
 ```python
-async def process_one(url: str, forced: Optional[str], send: Callable) -> bool
+async def process_one(url: str, forced: Optional[str], send: Callable,
+                      send_back: Optional[bool] = None,
+                      upload: Optional[Callable] = None,
+                      chat_id: int = 0) -> bool
 ```
 
-`send(text, **kw)` は IM にメッセージを届ける非同期呼び出し可能オブジェクトです。1つ実装するだけ：
+`send(text, **kw)` はテキストを届ける非同期呼び出し可能オブジェクト、`upload(path, caption) -> (ok, note)` はファイルを届ける任意のコールバックです。両方を実装します：
 
 ```python
 # LINE Messaging API
@@ -202,13 +238,20 @@ async def send(text, **kw):
 async def send(text, **kw):
     await wecom.send_text(user_id, text)
     return None
+
+# 返送の例（LINE）
+async def upload(path, caption=""):
+    with open(path, "rb") as f:
+        await line_bot_api.push_message(user_id, ImageSendMessage(...))
+    return True, f"{path.name} を返送しました"
 ```
 
 メッセージハンドラから呼び出します：
 
 ```python
 urls = URL_RE.findall(text)
-await asyncio.gather(*(process_one(u, forced, send) for u in urls), return_exceptions=True)
+await asyncio.gather(*(process_one(u, forced, send, upload=upload, chat_id=chat_id)
+                       for u in urls), return_exceptions=True)
 ```
 
 `active_text()` / `failed_text()` / `failed_kb()` は IM 非依存でそのまま再利用できます。
@@ -247,7 +290,9 @@ await asyncio.gather(*(process_one(u, forced, send) for u in urls), return_excep
 ```bash
 # コンテナ内で実行（デプロイ後）
 cd /opt/yt-tg-bot && python verify_all.py
-# 期待値：TOTAL 60  PASS 60  FAIL 0  RESULT ALL_PASS
+# 期待値：TOTAL 77  PASS 77  FAIL 0  RESULT ALL_PASS
+# L 節（返送ロジック 17 項目）はフェイク Bot でローカルでも実行可能：
+#   python3 -c "import asyncio,verify_all; asyncio.run(verify_all.test_sendback())"
 ```
 
 検証スクリプトは起動時に `purge_test_artifacts()` で過去の残留物を消し、最後に「テスト生成物が無いこと」を検証します（ディレクトリには実動画が多数あるため「1ファイルだけ」とは検証できません）。

@@ -4,6 +4,7 @@
 import asyncio
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, "/opt/yt-tg-bot")
 import bot  # noqa: E402
@@ -27,9 +28,11 @@ class Msg:
     def __init__(self, store, text):
         self.store = store
         self.text = text
+        self.markups = []
 
     async def reply_text(self, text, **kw):
         self.store.append(("reply", text))
+        self.markups.append(kw.get("reply_markup"))
         return Sent(self.store)
 
 
@@ -86,6 +89,141 @@ def purge_test_artifacts():
                     if not any(i in l for i in TEST_IDS)]
             open(a, "w").write("\n".join(keep) + ("\n" if keep else ""))
     bot.failed_downloads.clear()
+
+
+class FakeBot:
+    """假的 Telegram Bot：只记录上传调用，不发网络请求。"""
+
+    def __init__(self):
+        self.calls = []
+
+    async def send_video(self, **kw):
+        self.calls.append(("video", kw["chat_id"], kw["caption"], kw["video"].read()))
+
+    async def send_document(self, **kw):
+        self.calls.append(("document", kw["chat_id"], kw["caption"], kw["document"].read()))
+
+
+class BotCtx(Ctx):
+    def __init__(self):
+        super().__init__()
+        self.bot = FakeBot()
+
+
+class Query:
+    def __init__(self, data, chat_id):
+        self.data = data
+        self.message = type("M", (), {"chat_id": chat_id, "reply_markup": None})()
+        self.edits = []
+
+    async def answer(self):
+        return True
+
+    async def edit_message_text(self, text, **kw):
+        self.edits.append(text)
+        return self
+
+
+class CallbackUpd:
+    def __init__(self, query):
+        self.callback_query = query
+        self.effective_user = User()
+
+
+async def test_sendback():
+    """文件回传的纯逻辑测试：不依赖真实下载与真实 Telegram 连接。"""
+    import tempfile
+    import time
+
+    saved_mode = bot.SEND_BACK_MODE
+    saved_limit = bot.SEND_BACK_MAX_MB
+    saved_dirs = bot.dirs
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "sample.mp4"
+            p.write_bytes(b"fake-video" * 100)
+            bot.dirs = lambda: [Path(tmpdir)]
+            bot.SEND_BACK_MODE = "off"
+            bot.SEND_BACK_MAX_MB = 45.0
+            check("回传模式 off 时不自动回传", not bot.wants_send_back(None))
+            check("显式「发回」可覆盖 off", bot.wants_send_back(True))
+            bot.SEND_BACK_MODE = "always"
+            check("回传模式 always 自动回传", bot.wants_send_back(None))
+            check("显式「不发回」可覆盖 always", not bot.wants_send_back(False))
+
+            # 前缀顺序可叠加
+            url = "https://www.youtube.com/watch?v=abcdefghijk"
+            rest, forced, sb = bot.parse_prefixes("发回 指定 " + url)
+            check("前缀 发回+指定 任意顺序", rest == url and forced == bot.YOUTUBE_DIR and sb is True,
+                  (rest, forced, sb))
+            rest, forced, sb = bot.parse_prefixes("指定 发回 " + url)
+            check("前缀 指定+发回 任意顺序", rest == url and forced == bot.YOUTUBE_DIR and sb is True,
+                  (rest, forced, sb))
+            rest, forced, sb = bot.parse_prefixes("nosend language " + url)
+            check("前缀 nosend+language 任意顺序", rest == url and forced == bot.DOWNLOAD_DIR and sb is False,
+                  (rest, forced, sb))
+
+            # 按钮 token 绑定 chat
+            kb = bot.send_back_kb([p], 123)
+            tokens = [b.callback_data[3:] for row in kb.inline_keyboard for b in row]
+            check("回传键盘生成 token", len(tokens) == 1 and tokens[0] in bot.send_back_cache,
+                  tokens)
+            check("回传 token 绑定 chat_id", bot.send_back_cache[tokens[0]]["chat_id"] == 123)
+            bot.send_back_cache[tokens[0]]["ts"] = time.time() - bot.SEND_BACK_TTL - 1
+            bot.cleanup_send_back_cache()
+            check("过期回传 token 被清理", tokens[0] not in bot.send_back_cache)
+
+            # 真实上传走假 Bot
+            token = bot.register_send_back(p, 123)
+            ctx = BotCtx()
+            ok, note = await bot.upload_to_chat(ctx, 123, p, "测试标题")
+            check("upload_to_chat 上传视频", ok and ctx.bot.calls[0][0] == "video", note)
+            check("upload_to_chat 写入 caption 与内容",
+                  ctx.bot.calls[0][2] == "测试标题" and len(ctx.bot.calls[0][3]) == 1000,
+                  str(ctx.bot.calls[0])[:80])
+
+            # 超过大小上限时不上传
+            bot.SEND_BACK_MAX_MB = 0.00001
+            ctx2 = BotCtx()
+            ok, note = await bot.upload_to_chat(ctx2, 123, p)
+            check("超过上限拒绝上传并提示 NAS 取用",
+                  not ok and "超过 Bot 回传上限" in note and not ctx2.bot.calls, note)
+            bot.SEND_BACK_MAX_MB = 45.0
+
+            # /sendback 无参数：列最近文件按钮
+            u = Upd("/sendback")
+            await bot.sendback_cmd(u, BotCtx())
+            markup = u.message.markups[-1] if u.message.markups else None
+            labels = ([b.text for row in markup.inline_keyboard for b in row]
+                      if markup else [])
+            check("/sendback 列出回传按钮", any("📤" in x for x in labels), labels)
+
+            # /sendback 关键词：按文件名搜索并上传
+            u2 = Upd("/sendback sample")
+            ctx3 = BotCtx()
+            await bot.sendback_cmd(u2, ctx3)
+            check("/sendback 关键词上传匹配文件",
+                  ctx3.bot.calls and ctx3.bot.calls[0][0] == "video", joined(u2)[:80])
+
+            # 按钮回调：上传并回执；错误 chat 拒绝
+            token = bot.register_send_back(p, 777)
+            good = CallbackUpd(Query("sb:" + token, 777))
+            ctx4 = BotCtx()
+            await bot.on_callback(good, ctx4)
+            check("回传按钮回调上传成功",
+                  ctx4.bot.calls and "已发回" in good.callback_query.edits[-1],
+                  good.callback_query.edits[-1] if good.callback_query.edits else "no edit")
+            bad = CallbackUpd(Query("sb:" + token, 999))
+            ctx5 = BotCtx()
+            await bot.on_callback(bad, ctx5)
+            check("回传按钮跨会话被拒绝",
+                  not ctx5.bot.calls and "过期或不属于当前会话" in bad.callback_query.edits[-1],
+                  bad.callback_query.edits[-1] if bad.callback_query.edits else "no edit")
+    finally:
+        bot.SEND_BACK_MODE = saved_mode
+        bot.SEND_BACK_MAX_MB = saved_limit
+        bot.dirs = saved_dirs
+        bot.send_back_cache.clear()
 
 
 async def main():
@@ -294,6 +432,9 @@ async def main():
           "█" in at and "MB/s" in at, at.replace("\n", " / ")[:120])
     bot.active_downloads.clear()
 
+    print("\n### L. 文件回传")
+    await test_sendback()
+
     print("\n" + "=" * 60)
     passed = sum(1 for _, ok in results if ok)
     failed = [n for n, ok in results if not ok]
@@ -303,4 +444,5 @@ async def main():
     print("RESULT", "ALL_PASS" if not failed else "SOME_FAIL")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

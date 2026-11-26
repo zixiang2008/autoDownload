@@ -8,12 +8,14 @@
 - 「📥 正在下载」：列出全部进行中任务（排队中 / 下载中）与实时状态，可自动刷新
 - 「❌ 失败任务」：记录全部失败任务（持久化到 JSON），可一键全部重新执行
 - 字幕 429 限流自动降级为「无字幕」重试，避免整片下载失败
+- 文件回传：完成后可选择让 Bot 把文件发回聊天（自动 / 按钮 / 按需），受大小上限约束
 """
 import asyncio
 import json
 import logging
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -39,11 +41,27 @@ MAX_CONCURRENT = int(os.getenv("MAX_CONCURRENT", "2"))
 ARCHIVE_NAME = ".yt-dlp-archive.txt"
 FAILED_STORE = Path(os.getenv("FAILED_STORE", "/opt/yt-tg-bot/failed.json"))
 LOCK_FILE = os.getenv("LOCK_FILE", "/run/yt-tg-bot.lock")
+LOG_FILE = os.getenv("LOG_FILE", "/var/log/yt-tg-bot.log")
+
+# 文件回传模式：off=不主动回传 / ask=完成后给「📤 发回文件」按钮 / always=完成后自动发回
+SEND_BACK_MODE = os.getenv("SEND_BACK_MODE", "off").strip().lower()
+if SEND_BACK_MODE not in ("off", "ask", "always"):
+    SEND_BACK_MODE = "off"
+try:
+    SEND_BACK_MAX_MB = float(os.getenv("SEND_BACK_MAX_MB", "45") or 0)
+except ValueError:
+    SEND_BACK_MAX_MB = 45.0
+SEND_BACK_MAX_MB = max(0.0, SEND_BACK_MAX_MB)  # 0 = 不限制
+try:
+    SEND_BACK_TTL = int(os.getenv("SEND_BACK_TTL", "3600") or 3600)
+except ValueError:
+    SEND_BACK_TTL = 3600  # 回传按钮有效期（秒）
+send_back_cache = {}  # token -> {"path": str, "chat_id": int, "ts": float}
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.FileHandler("/var/log/yt-tg-bot.log", mode="a"),
+    handlers=[logging.FileHandler(LOG_FILE, mode="a"),
               logging.StreamHandler()],
 )
 log = logging.getLogger("yt-tg")
@@ -61,14 +79,14 @@ failed_lock = asyncio.Lock()
 MAIN_MENU = ReplyKeyboardMarkup(
     [["📊 统计信息", "📁 文件管理"],
      ["📥 正在下载", "❌ 失败任务"],
-     ["⚙️ 系统状态", "📥 使用说明"],
-     ["❓ 帮助"]],
+     ["📤 发回文件", "⚙️ 系统状态"],
+     ["📥 使用说明", "❓ 帮助"]],
     resize_keyboard=True, is_persistent=True,
 )
 FILES_MENU = ReplyKeyboardMarkup(
     [["📋 最近 10 个", "📈 全部统计"],
-     ["📥 正在下载", "❌ 失败任务"],
-     ["🔙 返回主菜单"]],
+     ["📤 发回文件", "📥 正在下载"],
+     ["❌ 失败任务", "🔙 返回主菜单"]],
     resize_keyboard=True, is_persistent=True,
 )
 STATS_MENU = ReplyKeyboardMarkup(
@@ -122,6 +140,82 @@ def progress_bar(pct, width=12):
 
 def dirs():
     return [DOWNLOAD_DIR, YOUTUBE_DIR]
+
+
+# ---------------------------------------------------------------- 文件回传（Bot 上传）
+def cleanup_send_back_cache():
+    """清掉过期回传按钮，避免 token 无限增长。"""
+    now = time.time()
+    for tok, e in list(send_back_cache.items()):
+        if now - e.get("ts", 0) > SEND_BACK_TTL:
+            send_back_cache.pop(tok, None)
+
+
+def register_send_back(path, chat_id):
+    """登记一个可回传文件，返回短 token（绑定 chat，过期自动失效）。"""
+    cleanup_send_back_cache()
+    token = secrets.token_urlsafe(6)
+    send_back_cache[token] = {"path": str(path), "chat_id": int(chat_id), "ts": time.time()}
+    return token
+
+
+def recent_files(limit=10):
+    files = []
+    for d in dirs():
+        files += [p for p in d.rglob("*") if p.is_file() and not p.name.startswith(".")]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[:limit]
+
+
+def send_back_kb(paths, chat_id):
+    rows, row = [], []
+    for p in paths:
+        token = register_send_back(p, chat_id)
+        label = p.name if len(p.name) <= 26 else p.name[:23] + "..."
+        row.append(InlineKeyboardButton("📤 " + label, callback_data=f"sb:{token}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def wants_send_back(explicit=None):
+    """显式前缀优先，其次全局模式。"""
+    if explicit is not None:
+        return explicit
+    return SEND_BACK_MODE == "always"
+
+
+async def upload_to_chat(ctx, chat_id, file_path, caption=""):
+    """把文件通过 Bot 上传到指定聊天，返回 (成功与否, 说明)。"""
+    p = Path(file_path)
+    if not p.is_file():
+        return False, "文件已不存在或已被移走"
+    size = p.stat().st_size
+    if SEND_BACK_MAX_MB and size > SEND_BACK_MAX_MB * 1024 * 1024:
+        return False, (f"文件 {human_size(size)} 超过 Bot 回传上限 "
+                       f"{SEND_BACK_MAX_MB:g} MB，请到 NAS 直接取用")
+    caption = (caption or p.name)[:1024]
+    methods = ["send_document"]
+    if p.suffix.lower() in VIDEO_EXTS and p.suffix.lower() not in {".mp3", ".m4a", ".opus", ".flac", ".wav"}:
+        methods.insert(0, "send_video")  # 视频优先走内联播放，失败再退回文档
+    last = None
+    for method in methods:
+        try:
+            with p.open("rb") as fh:
+                kw = {"chat_id": chat_id, "caption": caption}
+                if method == "send_video":
+                    kw.update(video=fh, supports_streaming=True)
+                else:
+                    kw["document"] = fh
+                await getattr(ctx.bot, method)(**kw)
+            return True, f"已发回 {p.name}（{human_size(size)}）"
+        except Exception as e:  # noqa: BLE001
+            last = e
+            log.warning("%s failed for %s: %s", method, p, e)
+    return False, f"Bot 上传失败: {str(last)[:160]}"
 
 
 # ---------------------------------------------------------------- 失败任务持久化
@@ -456,8 +550,12 @@ def failed_kb():
 
 
 # ---------------------------------------------------------------- 单条下载
-async def process_one(url, forced, send):
-    """下载一条链接。send(text, **kw) 负责发消息。返回 True 表示成功（含跳过）。"""
+async def process_one(url, forced, send, send_back=None, upload=None, chat_id=0):
+    """下载一条链接。send(text, **kw) 负责发文字；upload(path, caption) 可选地回传文件。
+
+    send_back=True/False 覆盖全局 SEND_BACK_MODE；None 表示跟随全局配置。
+    返回 True 表示成功（含跳过）。
+    """
     target_dir = Path(forced) if forced else (DOWNLOAD_DIR if is_youtube(url) else YOUTUBE_DIR)
     target_dir.mkdir(parents=True, exist_ok=True)
     msg = await send("🔍 获取视频信息...", reply_markup=MAIN_MENU)
@@ -488,6 +586,15 @@ async def process_one(url, forced, send):
         await clear_failure(url)
         await safe_edit(msg, f"♻️ 已存在，跳过下载\n🎬 {existed.name}\n📁 {target_dir}",
                         send, reply_markup=MAIN_MENU)
+        if upload and wants_send_back(send_back):
+            ok, note = await upload(existed, existed.name)
+            await send(("📤 " if ok else "⚠️ ") + note, reply_markup=MAIN_MENU)
+        elif upload and (send_back is None and SEND_BACK_MODE == "ask"):
+            token = register_send_back(existed, chat_id)
+            await send("📦 文件已存在，需要 Bot 发回可点下方按钮（1 小时内有效）。",
+                       reply_markup=InlineKeyboardMarkup([
+                           [InlineKeyboardButton("📤 发回文件", callback_data=f"sb:{token}")]
+                       ]))
         return True
 
     # 去重 2：同一条链接正在下载（并发消息）
@@ -554,6 +661,18 @@ async def process_one(url, forced, send):
             size = os.path.getsize(filename) if os.path.exists(filename) else 0
             await safe_edit(msg, f"✅ 完成\n🎬 {t}\n📁 {target_dir}/{Path(filename).name}\n📦 {human_size(size)}",
                             send, reply_markup=MAIN_MENU)
+            if upload and wants_send_back(send_back):
+                # 自动回传（always 模式或消息显式要求）
+                ok, note = await upload(filename, t or Path(filename).name)
+                await send(("📤 " if ok else "⚠️ ") + note, reply_markup=MAIN_MENU)
+            elif upload and (send_back is None and SEND_BACK_MODE == "ask"):
+                # 按需回传：给一个带时效的按钮，用户点了才上传
+                token = register_send_back(filename, chat_id)
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📤 发回文件", callback_data=f"sb:{token}")]
+                ])
+                await send(f"📦 文件已存 NAS，需要 Bot 发回可点下方按钮（1 小时内有效）。",
+                           reply_markup=kb)
         return True
     finally:
         async with inflight_lock:
@@ -591,7 +710,7 @@ async def _poll(msg, title, progress, send):
 
 
 # ---------------------------------------------------------------- 重试
-async def retry_failed(send, urls=None):
+async def retry_failed(send, urls=None, upload=None, chat_id=0):
     async with failed_lock:
         items = [dict(e) for e in failed_downloads if not urls or e.get("url") in urls]
     if not items:
@@ -599,7 +718,8 @@ async def retry_failed(send, urls=None):
     ok_n = 0
     for e in items:
         try:
-            good = await process_one(e["url"], e.get("target_dir") or None, send)
+            good = await process_one(e["url"], e.get("target_dir") or None, send,
+                                     upload=upload, chat_id=chat_id)
         except Exception as ex:  # noqa: BLE001
             log.warning("retry failed for %s: %s", e["url"], ex)
             good = False
@@ -624,6 +744,8 @@ async def post_init(app):
         BotCommand("retry", "重试全部失败"),
         BotCommand("clearfailed", "清空失败列表"),
         BotCommand("scan", "扫描未完成下载"),
+        BotCommand("sendback", "把文件发回 Telegram"),
+        BotCommand("get", "把文件发回 Telegram"),
         BotCommand("sys", "系统状态"),
         BotCommand("usage", "使用说明"),
         BotCommand("help", "帮助"),
@@ -639,11 +761,14 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton("📁 文件列表", callback_data="list")],
         [InlineKeyboardButton("📥 正在下载", callback_data="downloading"),
          InlineKeyboardButton("❌ 失败任务", callback_data="failed")],
-        [InlineKeyboardButton("❓ 帮助", callback_data="help")],
+        [InlineKeyboardButton("📤 发回文件", callback_data="sendback"),
+         InlineKeyboardButton("❓ 帮助", callback_data="help")],
     ])
     await update.message.reply_text(
         "🎬 YouTube 下载器\n发送链接即下载到 NAS。YouTube 链接 -> language，其它链接 -> youturb。\n"
-        "消息前加「指定」可强制存 youturb。支持多链接、播放列表、自动字幕；已下载过的视频会自动跳过。",
+        "消息前加「指定」可强制存 youturb；加「发回」可让 Bot 把文件传回聊天。"
+        "支持多链接、播放列表、自动字幕；已下载过的视频会自动跳过。\n"
+        f"文件回传模式：{SEND_BACK_MODE}（上限 {SEND_BACK_MAX_MB:g} MB）",
         reply_markup=kb,
     )
     await update.message.reply_text("👇 使用下方菜单", reply_markup=MAIN_MENU)
@@ -655,6 +780,10 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• YouTube 链接 -> NAS " + NAS_LANGUAGE + "\n"
         "• 其它链接 -> NAS " + NAS_YOUTURB + "\n"
         "• 消息前加「指定」强制存 youturb；加 language 强制存 language\n"
+        "• 消息前加「发回」/「回传」/ sendback 可让 Bot 把下载好的文件发回聊天\n"
+        "• /sendback 或菜单「📤 发回文件」可挑选最近文件回传；/sendback 关键词 按文件名搜索\n"
+        "• 回传模式 " + SEND_BACK_MODE + "（off 关闭 / ask 给按钮 / always 自动发回），上限 "
+        + f"{SEND_BACK_MAX_MB:g} MB\n"
         "命令：/start 菜单 /status 统计 /files 文件列表 /downloading 正在下载\n"
         "     /failed 失败任务 /retry 重试全部失败 /clearfailed 清空 /scan 扫描未完成 /sys 系统状态\n"
         "同一视频重复发送会自动跳过，不会重复下载。",
@@ -707,6 +836,42 @@ def _chat_sender(ctx, chat_id):
     return send
 
 
+def _chat_uploader(ctx, chat_id):
+    async def upload(path, caption=""):
+        return await upload_to_chat(ctx, chat_id, path, caption)
+    return upload
+
+
+async def sendback_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """把 NAS 里已有的文件通过 Bot 发回聊天。无参数给最近文件按钮，带关键词按文件名搜索。"""
+    if not is_allowed(update.effective_user.id):
+        await update.message.reply_text("🚫 无权限", reply_markup=MAIN_MENU)
+        return
+    chat_id = chat_id_of(update)
+    parts = (update.message.text or "").split(maxsplit=1)
+    key = parts[1].strip().lower() if len(parts) > 1 else ""
+    files = recent_files(100)
+    if key:
+        matches = [p for p in files if key in p.name.lower()]
+        if not matches:
+            await update.message.reply_text(f"📁 没有找到文件名包含「{key}」的文件。",
+                                            reply_markup=MAIN_MENU)
+            return
+        ok, note = await upload_to_chat(ctx, chat_id, matches[0])
+        more = f"\n另有 {len(matches) - 1} 个匹配文件，可用 /sendback 关键词 精确查找。" if len(matches) > 1 else ""
+        await update.message.reply_text(("📤 " if ok else "⚠️ ") + note + more,
+                                        reply_markup=MAIN_MENU)
+        return
+    shown = recent_files(10)
+    if not shown:
+        await update.message.reply_text("📁 暂无可回传的文件。", reply_markup=MAIN_MENU)
+        return
+    await update.message.reply_text(
+        f"📤 选择要发回的文件（上限 {SEND_BACK_MAX_MB:g} MB，1 小时内有效）：",
+        reply_markup=send_back_kb(shown, chat_id),
+    )
+
+
 async def retry_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update.effective_user.id):
         await update.message.reply_text("🚫 无权限", reply_markup=MAIN_MENU)
@@ -716,8 +881,9 @@ async def retry_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     n = len(failed_downloads)
     await update.message.reply_text(f"🔁 开始重新执行 {n} 个失败任务...", reply_markup=MAIN_MENU)
-    send = _chat_sender(ctx, chat_id_of(update))
-    ok_n, total = await retry_failed(send)
+    chat_id = chat_id_of(update)
+    send = _chat_sender(ctx, chat_id)
+    ok_n, total = await retry_failed(send, upload=_chat_uploader(ctx, chat_id), chat_id=chat_id)
     await update.message.reply_text(
         f"🔁 重试结束：成功 {ok_n}/{total}，仍失败 {len(failed_downloads)} 个。",
         reply_markup=MAIN_MENU,
@@ -745,6 +911,23 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     data = q.data
+    if data == "sendback":
+        files = recent_files(10)
+        if not files:
+            await q.edit_message_text("📁 暂无可回传的文件。")
+            return
+        await q.edit_message_text("📤 选择要发回的文件（1 小时内有效）：",
+                                  reply_markup=send_back_kb(files, q.message.chat_id))
+        return
+    if data.startswith("sb:"):
+        cleanup_send_back_cache()
+        entry = send_back_cache.get(data[3:])
+        if not entry or entry.get("chat_id") != q.message.chat_id:
+            await q.edit_message_text("⚠️ 回传链接已过期或不属于当前会话，请重新发送 /sendback。")
+            return
+        ok, note = await upload_to_chat(ctx, q.message.chat_id, entry["path"])
+        await q.edit_message_text(("📤 " if ok else "⚠️ ") + note)
+        return
     if data == "stats":
         await q.edit_message_text(stats_text(), reply_markup=q.message.reply_markup)
     elif data == "list":
@@ -779,7 +962,8 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         n = len(failed_downloads)
         await q.edit_message_text(f"🔁 开始重新执行 {n} 个失败任务...", reply_markup=failed_kb())
         send = _chat_sender(ctx, q.message.chat_id)
-        ok_n, total = await retry_failed(send)
+        ok_n, total = await retry_failed(send, upload=_chat_uploader(ctx, q.message.chat_id),
+                                         chat_id=q.message.chat_id)
         try:
             await q.edit_message_text(
                 f"🔁 重试结束：成功 {ok_n}/{total}，仍失败 {len(failed_downloads)} 个。",
@@ -797,6 +981,43 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------- 消息路由
+def parse_prefixes(text):
+    """剥离消息前置关键字，返回 (剩余文本, 目标目录或 None, 回传开关或 None)。
+
+    回传开关（发回/不发回…）与路由前缀（指定/language…）可以任意顺序叠加。
+    """
+    forced = None
+    send_back = None
+    while True:
+        m = re.match(r"(?i)^\s*(不发回|不回传|nosend)\s*", text)
+        if m:
+            send_back = False
+            text = text[m.end():]
+            continue
+        m = re.match(r"(?i)^\s*(发回|回传|sendback)\s*", text)
+        if m:
+            send_back = True
+            text = text[m.end():]
+            continue
+        m = re.match(r"^\s*指定\s*", text)
+        if m:
+            forced = YOUTUBE_DIR
+            text = text[m.end():]
+            continue
+        m = re.match(r"(?i)^\s*(language|语言)\s*", text)
+        if m:
+            forced = DOWNLOAD_DIR
+            text = text[m.end():]
+            continue
+        m = re.match(r"(?i)^\s*(youturb|youtube|yt)\s*", text)
+        if m:
+            forced = YOUTUBE_DIR
+            text = text[m.end():]
+            continue
+        break
+    return text, forced, send_back
+
+
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update.effective_user.id):
         await update.message.reply_text("🚫 无权限", reply_markup=MAIN_MENU)
@@ -814,6 +1035,9 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if text == "❌ 失败任务":
         await update.message.reply_text(failed_text(), reply_markup=failed_kb())
+        return
+    if text == "📤 发回文件":
+        await sendback_cmd(update, ctx)
         return
 
     if menu == "main":
@@ -839,7 +1063,9 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "直接粘贴视频链接，支持多链接与播放列表。\n"
                 f"YouTube 视频存: NAS {NAS_LANGUAGE}\n"
                 f"其它链接存: NAS {NAS_YOUTURB}\n"
-                "消息前加「指定」可强制存 youturb；重复链接会自动跳过。",
+                "消息前加「指定」可强制存 youturb；加「发回」让 Bot 回传文件；"
+                f"回传模式 {SEND_BACK_MODE}，上限 {SEND_BACK_MAX_MB:g} MB。"
+                "重复链接会自动跳过。",
                 reply_markup=MAIN_MENU)
             return
     if menu == "files":
@@ -863,19 +1089,8 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"🧾 文件数量: {total}", reply_markup=STATS_MENU)
             return
 
-    # 路由：显式关键字优先，否则按链接来源判断
-    # 默认：YouTube -> language；其它链接 -> youturb；消息前加「指定」强制存 youturb
-    forced = None
-    low = text.lstrip().lower()
-    if low.startswith("指定"):
-        forced = YOUTUBE_DIR
-        text = re.sub(r"^\s*指定\s*", "", text, count=1)
-    elif low.startswith("language") or low.startswith("语言"):
-        forced = DOWNLOAD_DIR
-        text = re.sub(r"(?i)^\s*(language|语言)\s*", "", text, count=1)
-    elif low.startswith("youturb") or low.startswith("youtube") or re.match(r"^yt\s", low):
-        forced = YOUTUBE_DIR
-        text = re.sub(r"(?i)^\s*(youturb|youtube|yt)\s*", "", text, count=1)
+    # 前缀可任意顺序叠加（发回 / 指定 / language 等），由 parse_prefixes 统一剥离
+    text, forced, send_back = parse_prefixes(text)
 
     urls = URL_RE.findall(text)
     if not urls:
@@ -885,7 +1100,10 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     async def send(msg_text, **kw):
         return await update.message.reply_text(msg_text, **kw)
 
-    await asyncio.gather(*(process_one(u, forced, send) for u in urls),
+    chat_id = chat_id_of(update)
+    upload = _chat_uploader(ctx, chat_id)
+    await asyncio.gather(*(process_one(u, forced, send, send_back=send_back,
+                                        upload=upload, chat_id=chat_id) for u in urls),
                          return_exceptions=True)
 
 
@@ -922,12 +1140,16 @@ def main():
     app.add_handler(CommandHandler("retry", retry_cmd))
     app.add_handler(CommandHandler("clearfailed", clearfailed_cmd))
     app.add_handler(CommandHandler("scan", scan_cmd))
+    app.add_handler(CommandHandler("sendback", sendback_cmd))
+    app.add_handler(CommandHandler("get", sendback_cmd))
     app.add_handler(CommandHandler("sys", lambda u, c: u.message.reply_text(
         system_text(), reply_markup=MAIN_MENU)))
     app.add_handler(CommandHandler("usage", lambda u, c: u.message.reply_text(
         f"直接粘贴视频链接，支持多链接与播放列表。\n"
         f"YouTube -> NAS {NAS_LANGUAGE}\n其它 -> NAS {NAS_YOUTURB}\n"
-        "消息前加「指定」强制 youturb；重复链接会自动跳过。",
+        "消息前加「指定」强制 youturb；加「发回」用 Bot 回传文件；"
+        f"也可 /sendback 选文件回传（模式 {SEND_BACK_MODE}，上限 {SEND_BACK_MAX_MB:g} MB）。"
+        "重复链接会自动跳过。",
         reply_markup=MAIN_MENU)))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))

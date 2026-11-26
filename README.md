@@ -40,7 +40,8 @@
 - ❌ **失败任务记录 + 一键重试**：获取信息失败 / 下载异常两类失败持久化到 JSON，重启不丢；`🔁 全部重新执行` 逐条重跑，成功的自动移除
 - 🔎 **扫描未完成**：扫目录里的 `*.part` / `*.ytdl`，用文件名中的 11 位视频 ID 还原成 YouTube 链接并加入失败列表续传
 - 📝 **字幕 429 降级**：字幕被限流时自动降级为"无字幕"重试，视频仍可完成（提示追加"（无字幕）"）
-- 🧩 **IM 解耦**：核心 `process_one(url, forced, send)` 只依赖一个 `send` 回调，可适配任何 IM
+- 📤 **文件回传（可选）**：下载完成后可让 Bot 把文件发回聊天——三种模式 `off`（默认）/ `ask`（完成后给按钮）/ `always`（自动发回），也可在消息前加 `发回` 单次开启；超过上限（默认 45 MB）时提示到 NAS 取用
+- 🧩 **IM 解耦**：核心 `process_one(url, forced, send, send_back=None, upload=None)` 只依赖 `send` 与可选 `upload` 回调，可适配任何 IM
 - 🔒 **单实例锁**：fcntl 锁防止多进程同时 getUpdates 造成 409 Conflict / "正在下载列表为空"
 - 🗂 **菜单交互**：主菜单 / 文件菜单 / 统计菜单，按钮与命令双入口
 
@@ -73,6 +74,13 @@
             │   ├─ language/   (YouTube)         │
             │   └─ youturb/    (其它链接)        │
             └────────────────────────────────────┘
+                          │
+                          │ upload(path, caption)（可选）
+                          ▼
+                 ┌────────────────────────┐
+                 │ IM 回传：send_video /  │
+                 │ send_document / push   │
+                 └────────────────────────┘
 ```
 
 ---
@@ -82,7 +90,7 @@
 ```
 autoDownload/
 ├── bot.py                 # 主程序（Telegram 实现 + 核心引擎）
-├── verify_all.py          # 60 项端到端验证脚本
+├── verify_all.py          # 77 项端到端验证脚本（含 17 项回传逻辑测试）
 ├── install.sh             # 安装脚本
 ├── restart.sh             # 安全重启脚本（仅杀真正的 python 进程）
 ├── yt-tg-bot.service      # systemd 服务文件
@@ -127,6 +135,11 @@ ADMIN_IDS=          # 留空 = 所有人可用；填 Telegram user id 限制
 MAX_CONCURRENT=2
 FAILED_STORE=/opt/yt-tg-bot/failed.json
 LOCK_FILE=/run/yt-tg-bot.lock
+LOG_FILE=/var/log/yt-tg-bot.log
+# 文件回传：off 关闭 / ask 完成后给按钮 / always 自动发回
+SEND_BACK_MODE=off
+# 单文件回传上限 MB（Bot API 硬上限 50，默认 45；0=不限制）
+SEND_BACK_MAX_MB=45
 ```
 
 ### 4. 启动
@@ -146,6 +159,7 @@ systemctl start yt-tg-bot
 https://www.youtube.com/watch?v=xxxx
 指定 https://www.youtube.com/watch?v=yyyy   # 强制存 youturb
 language https://example.com/video.mp4       # 强制存 language
+发回 https://www.youtube.com/watch?v=zzzz    # 下载后让 Bot 回传文件
 ```
 
 ---
@@ -162,10 +176,11 @@ language https://example.com/video.mp4       # 强制存 language
 | `/retry` | 重试全部失败 |
 | `/clearfailed` | 清空失败记录 |
 | `/scan` | 扫描未完成下载 |
+| `/sendback` `/get` | 列出最近文件，点按钮让 Bot 发回；`/sendback 关键词` 按文件名搜索并回传 |
 | `/sys` | 系统状态 |
 | `/help` | 帮助 |
 
-菜单按钮：`📊 统计信息` `📁 文件管理` `📥 正在下载` `❌ 失败任务` `⚙️ 系统状态` `📥 使用说明` `❓ 帮助`
+菜单按钮：`📊 统计信息` `📁 文件管理` `📥 正在下载` `❌ 失败任务` `📤 发回文件` `⚙️ 系统状态` `📥 使用说明` `❓ 帮助`
 
 ---
 
@@ -178,6 +193,24 @@ language https://example.com/video.mp4       # 强制存 language
 | 前缀 `指定` | 强制 `youturb` |
 | 前缀 `language` / `语言` | 强制 `language` |
 | 前缀 `youturb` / `youtube` / `yt` | 强制 `youturb` |
+| 前缀 `发回` / `回传` / `sendback` | 本次强制回传文件（可与上面路由前缀叠加） |
+| 前缀 `不发回` / `不回传` / `nosend` | 本次强制不回传（覆盖 `always` 模式） |
+
+---
+
+## 文件回传（可选）
+
+下载仍然落在 NAS；"回传"只是**额外**把文件通过 Bot 发到当前聊天，方便手机直接查看/转发，不替代 NAS 存档。
+
+- **三种模式**（`SEND_BACK_MODE`，默认 `off`）：
+  - `off`：不主动回传（旧版行为）；消息前加 `发回` 才回传。
+  - `ask`：下载完成后发一条带 **📤 发回文件** 按钮的消息，点了才上传。
+  - `always`：下载完成后自动上传。
+- **单次覆盖**：`发回` / `回传` / `sendback` 强制打开；`不发回` / `不回传` / `nosend` 强制关闭。示例：`发回 指定 <YouTube 链接>` = 存 youturb 并回传。
+- **手动回传已有文件**：`/sendback`（或菜单 `📤 发回文件`）列出最近 10 个文件的按钮；`/sendback 关键词` 按文件名模糊搜索并回传最新匹配项。
+- **大小限制**：Telegram Bot API 单文件上限 50 MB，默认设 45 MB 留余量（`SEND_BACK_MAX_MB`）；超限不上传，提示到 NAS 取。`send_video` 失败会自动退回 `send_document`。
+- **安全**：按钮 token 随机生成、绑定 `chat_id`、1 小时过期；别的会话点同一按钮会被拒绝。
+- **已跳过（重复链接）的文件**：同样支持显式 `发回`，不会重新下载，只把已存在的文件传回。
 
 ---
 
@@ -186,10 +219,13 @@ language https://example.com/video.mp4       # 强制存 language
 核心下载函数签名：
 
 ```python
-async def process_one(url: str, forced: Optional[str], send: Callable) -> bool
+async def process_one(url: str, forced: Optional[str], send: Callable,
+                      send_back: Optional[bool] = None,
+                      upload: Optional[Callable] = None,
+                      chat_id: int = 0) -> bool
 ```
 
-`send(text, **kw)` 是一个异步可调用对象，负责把消息发到 IM。你只需要为你的 IM 实现 `send`：
+`send(text, **kw)` 是异步可调用对象，负责发文字；`upload(path, caption) -> (ok, note)` 是可选的回传回调，负责把文件发到 IM。你只需要为你的 IM 实现这两个回调：
 
 ```python
 # LINE Messaging API 示例
@@ -201,13 +237,20 @@ async def send(text, **kw):
 async def send(text, **kw):
     await wecom.send_text(user_id, text)
     return None
+
+# 回传文件示例（LINE）
+async def upload(path, caption=""):
+    with open(path, "rb") as f:
+        await line_bot_api.push_message(user_id, ImageSendMessage(...))
+    return True, f"已发回 {path.name}"
 ```
 
 然后在消息处理器里调用：
 
 ```python
 urls = URL_RE.findall(text)
-await asyncio.gather(*(process_one(u, forced, send) for u in urls), return_exceptions=True)
+await asyncio.gather(*(process_one(u, forced, send, upload=upload, chat_id=chat_id)
+                       for u in urls), return_exceptions=True)
 ```
 
 `active_text()` / `failed_text()` / `failed_kb()` 等文案函数与 IM 无关，可直接复用。
@@ -246,7 +289,9 @@ autoDownload 的一个实际应用场景：把 YouTube 上的清迈生活、旅�
 ```bash
 # 在容器内运行（需先部署）
 cd /opt/yt-tg-bot && python verify_all.py
-# 预期：TOTAL 60  PASS 60  FAIL 0  RESULT ALL_PASS
+# 预期：TOTAL 77  PASS 77  FAIL 0  RESULT ALL_PASS
+# 其中 L 节 17 项为文件回传逻辑测试，用假 Bot 在本地也能跑：
+#   python3 -c "import asyncio,verify_all; asyncio.run(verify_all.test_sendback())"
 ```
 
 验证脚本会在启动时 `purge_test_artifacts()` 清理历次残留，结尾断言"不含测试产物"（目录里已有真实视频，不能断言"只剩一个文件"）。

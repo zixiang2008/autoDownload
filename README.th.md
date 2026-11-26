@@ -40,7 +40,8 @@
 - ❌ **บันทึกงานล้มเหลว + ลองใหม่ทั้งหมด**: ทั้งการดึงข้อมูลล้มเหลวและข้อยกเว้นตอนดาวน์โหลดถูกบันทึกเป็น JSON คงอยู่หลังรีสตาร์ท; `🔁 ลองใหม่ทั้งหมด` จะรันซ้ำทีละรายการและลบรายการที่สำเร็จออก
 - 🔎 **สแกนงานที่ยังไม่เสร็จ**: สแกนไฟล์ `*.part` / `*.ytdl` ดึงรหัสวิดีโอ 11 ตัวอักษรจากชื่อไฟล์ สร้าง URL YouTube ใหม่ แล้วเพิ่มเข้าリストลองใหม่เพื่อดาวน์โหลดต่อ
 - 📝 **สำรองเมื่อซับไตเติล 429**: เมื่อซับไตเติลถูกจำกัดอัตรา จะลองใหม่โดยไม่มีซับไตเติลและวิดีโอยังดาวน์โหลดสำเร็จ (ข้อความต่อท้าย "ไม่มีซับไตเติล")
-- 🧩 **ไม่ผูกกับ IM**: แกน `process_one(url, forced, send)` ต้องการเพียง callback `send`
+- 📤 **ส่งไฟล์กลับ (ไม่บังคับ)**: หลังดาวน์โหลด บอทสามารถส่งไฟล์กลับเข้าแชทได้ — `off` (ค่าเริ่มต้น) / `ask` (ปุ่มหลังเสร็จ) / `always` (ส่งอัตโนมัติ) และขึ้นต้นข้อความด้วย `发回` เพื่อเปิดเฉพาะครั้งนั้น ไฟล์เกินขีดจำกัด (ค่าเริ่มต้น 45 MB) จะแจ้งให้ไปเอาใน NAS
+- 🧩 **ไม่ผูกกับ IM**: แกน `process_one(url, forced, send, send_back=None, upload=None)` ต้องการเพียง `send` และ callback `upload` ที่ไม่บังคับ
 - 🔒 **ล็อกอินสแตนซ์เดียว**: fcntl lock ป้องกันหลายโปรเซสเรียก `getUpdates` พร้อมกัน (409 Conflict / รายการว่าง)
 - 🗂 **เมนู**: เมนูหลัก / ไฟล์ / สถิติ ใช้ได้ทั้งปุ่มและคำสั่ง
 
@@ -74,6 +75,13 @@
             │   ├─ language/   (YouTube)          │
             │   └─ youturb/    (ลิงก์อื่น)         │
             └────────────────────────────────────┘
+                          │
+                          │ upload(path, caption) (ไม่บังคับ)
+                          ▼
+                 ┌────────────────────────┐
+                 │ ส่งกลับผ่าน IM:         │
+                 │ send_video / document  │
+                 └────────────────────────┘
 ```
 
 ---
@@ -83,7 +91,7 @@
 ```
 autoDownload/
 ├── bot.py                 # โปรแกรมหลัก (Telegram + แกนดาวน์โหลด)
-├── verify_all.py          # สคริปต์ตรวจสอบ E2E 60 กรณี
+├── verify_all.py          # สคริปต์ตรวจสอบ E2E 77 กรณี (รวมตรรกะส่งกลับ 17 รายการ)
 ├── install.sh             # สคริปต์ติดตั้ง
 ├── restart.sh             # รีสตาร์ทอย่างปลอดภัย (ฆ่าเฉพาะโปรเซส python จริง)
 ├── yt-tg-bot.service      # ไฟล์ systemd
@@ -128,6 +136,11 @@ ADMIN_IDS=          # ว่าง = ทุกคน, หรือใส่ Tele
 MAX_CONCURRENT=2
 FAILED_STORE=/opt/yt-tg-bot/failed.json
 LOCK_FILE=/run/yt-tg-bot.lock
+LOG_FILE=/var/log/yt-tg-bot.log
+# การส่งไฟล์กลับ: off=ปิด (ค่าเริ่มต้น) / ask=แสดงปุ่มหลังดาวน์โหลด / always=ส่งอัตโนมัติ
+SEND_BACK_MODE=off
+# ขีดจำกัดต่อไฟล์เป็น MB (API ของ Bot จำกัด 50, ค่าเริ่มต้น 45, 0=ไม่จำกัด)
+SEND_BACK_MAX_MB=45
 ```
 
 ### 4. เริ่มทำงาน
@@ -147,6 +160,7 @@ systemctl start yt-tg-bot
 https://www.youtube.com/watch?v=xxxx
 指定 https://www.youtube.com/watch?v=yyyy   # บังคับ youturb
 language https://example.com/video.mp4       # บังคับ language
+发回 https://www.youtube.com/watch?v=zzzz    # ให้บอทส่งไฟล์กลับหลังดาวน์โหลด
 ```
 
 ---
@@ -163,10 +177,11 @@ language https://example.com/video.mp4       # บังคับ language
 | `/retry` | ลองใหม่ทั้งหมด |
 | `/clearfailed` | ล้างบันทึกที่ล้มเหลว |
 | `/scan` | สแกนงานที่ยังไม่เสร็จ |
+| `/sendback` `/get` | แสดงไฟล์ล่าสุดแล้วส่งกลับผ่านปุ่ม; `/sendback คำค้นหา` ค้นหาตามชื่อไฟล์ |
 | `/sys` | สถานะระบบ |
 | `/help` | ช่วยเหลือ |
 
-ปุ่มเมนู: `📊 สถิติ` `📁 ไฟล์` `📥 กำลังดาวน์โหลด` `❌ ล้มเหลว` `⚙️ ระบบ` `📥 วิธีใช้` `❓ ช่วยเหลือ`
+ปุ่มเมนู: `📊 สถิติ` `📁 ไฟล์` `📥 กำลังดาวน์โหลด` `❌ ล้มเหลว` `📤 ส่งกลับ` `⚙️ ระบบ` `📥 วิธีใช้` `❓ ช่วยเหลือ`
 
 ---
 
@@ -179,6 +194,24 @@ language https://example.com/video.mp4       # บังคับ language
 | นำหน้า `指定` | บังคับ `youturb` |
 | นำหน้า `language` / `语言` | บังคับ `language` |
 | นำหน้า `youturb` / `youtube` / `yt` | บังคับ `youturb` |
+| นำหน้า `发回` / `回传` / `sendback` | บังคับส่งกลับสำหรับข้อความนี้ (ใช้ร่วมกับคำนำหน้าจัดเส้นทางได้) |
+| นำหน้า `不发回` / `不回传` / `nosend` | ปิดการส่งกลับสำหรับข้อความนี้ (override `always`) |
+
+---
+
+## การส่งไฟล์กลับ (ไม่บังคับ)
+
+ไฟล์ยังคงลง NAS เหมือนเดิม การ "ส่งกลับ" คือการ**ส่งไฟล์เพิ่มอีกทาง**ผ่านบอทเข้าแชทปัจจุบัน เพื่อดูหรือส่งต่อบนมือถือ ไม่ได้แทนที่การเก็บถาวรใน NAS
+
+- **สามโหมด** (`SEND_BACK_MODE`, ค่าเริ่มต้น `off`):
+  - `off`: ไม่ส่งอัตโนมัติ (แบบเดิม) ต้องขึ้นต้นด้วย `发回` เท่านั้น
+  - `ask`: หลังดาวน์โหลดสำเร็จ จะส่งข้อความพร้อมปุ่ม **📤 ส่งกลับ** อัปโหลดเฉพาะเมื่อกดปุ่ม
+  - `always`: อัปโหลดไฟล์เข้าแชทอัตโนมัติหลังดาวน์โหลด
+- **override รายข้อความ**: `发回` / `回传` / `sendback` บังคับเปิด; `不发回` / `不回传` / `nosend` บังคับปิด ตัวอย่าง: `发回 指定 <YouTube URL>` = บันทึก youturb แล้วส่งกลับ
+- **ส่งกลับไฟล์ที่มีอยู่แล้ว**: `/sendback` (หรือปุ่มเมนู **📤 ส่งกลับ**) แสดงไฟล์ล่าสุด 10 รายการเป็นปุ่ม; `/sendback คำค้นหา` ค้นหาชื่อไฟล์แบบคลุมเครือแล้วส่งไฟล์ที่ตรงล่าสุด
+- **ขีดจำกัดขนาด**: Telegram Bot API อนุญาตไม่เกิน 50 MB ต่อไฟล์ ตั้งค่าเริ่มต้น 45 MB (`SEND_BACK_MAX_MB`) เกินกำหนดจะไม่อัปโหลดและแจ้งให้เอาใน NAS; หาก `send_video` ล้มเหลวจะถอยไปใช้ `send_document`
+- **ความปลอดภัย**: token ของปุ่มสุ่ม ผูกกับ `chat_id` และหมดอายุใน 1 ชั่วโมง แชทอื่นกดปุ่มเดียวกันจะถูกปฏิเสธ
+- **ไฟล์ที่ข้ามแล้ว (ลิงก์ซ้ำ)**: ใช้ `发回` ได้เหมือนกัน ไม่ดาวน์โหลดซ้ำ เพียงส่งไฟล์ที่มีอยู่กลับมา
 
 ---
 
@@ -187,10 +220,13 @@ language https://example.com/video.mp4       # บังคับ language
 ลายเซ็นฟังก์ชันแกน:
 
 ```python
-async def process_one(url: str, forced: Optional[str], send: Callable) -> bool
+async def process_one(url: str, forced: Optional[str], send: Callable,
+                      send_back: Optional[bool] = None,
+                      upload: Optional[Callable] = None,
+                      chat_id: int = 0) -> bool
 ```
 
-`send(text, **kw)` คือ async callable ที่ส่งข้อความไปยัง IM ของคุณ เขียนเพียงครั้งเดียว:
+`send(text, **kw)` คือ async callable ที่ส่งข้อความไปยัง IM ของคุณ; `upload(path, caption) -> (ok, note)` คือ callback ไม่บังคับสำหรับส่งไฟล์ เขียนทั้งสองครั้งเดียว:
 
 ```python
 # LINE Messaging API
@@ -202,13 +238,20 @@ async def send(text, **kw):
 async def send(text, **kw):
     await wecom.send_text(user_id, text)
     return None
+
+# ตัวอย่างส่งกลับ (LINE)
+async def upload(path, caption=""):
+    with open(path, "rb") as f:
+        await line_bot_api.push_message(user_id, ImageSendMessage(...))
+    return True, f"ส่งกลับ {path.name} แล้ว"
 ```
 
 แล้วเรียกจาก message handler:
 
 ```python
 urls = URL_RE.findall(text)
-await asyncio.gather(*(process_one(u, forced, send) for u in urls), return_exceptions=True)
+await asyncio.gather(*(process_one(u, forced, send, upload=upload, chat_id=chat_id)
+                       for u in urls), return_exceptions=True)
 ```
 
 `active_text()` / `failed_text()` / `failed_kb()` ไม่ผูกกับ IM และนำกลับมาใช้ได้ทันที
@@ -247,7 +290,9 @@ await asyncio.gather(*(process_one(u, forced, send) for u in urls), return_excep
 ```bash
 # รันในคอนเทนเนอร์ (หลังติดตั้ง)
 cd /opt/yt-tg-bot && python verify_all.py
-# ผลที่คาด: TOTAL 60  PASS 60  FAIL 0  RESULT ALL_PASS
+# ผลที่คาด: TOTAL 77  PASS 77  FAIL 0  RESULT ALL_PASS
+# หมวด L (ตรรกะส่งกลับ 17 รายการ) รันได้ในเครื่องด้วยบอทปลอม:
+#   python3 -c "import asyncio,verify_all; asyncio.run(verify_all.test_sendback())"
 ```
 
 สคริปต์จะเรียก `purge_test_artifacts()` ตอนเริ่มเพื่อล้างของเหลือจากการทดสอบครั้งก่อน และตรวจสอบตอนท้ายว่า "ไม่มีไฟล์ทดสอบ" (โฟลเดอร์มีวิดีโอจริงอยู่มาก จึงยืนยันว่า "เหลือไฟล์เดียว" ไม่ได้)

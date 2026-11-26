@@ -40,7 +40,8 @@ Every day we see YouTube, Bilibili, and news-site video links in Telegram / LINE
 - ❌ **Failure log + one-tap retry**: both metadata failures and download exceptions are persisted to JSON and survive restarts; `🔁 Retry all` re-runs each task and removes the ones that succeed
 - 🔎 **Scan incomplete**: scans `*.part` / `*.ytdl` files, recovers the 11-character video ID from the filename, rebuilds the YouTube URL, and adds it to the retry list for resume
 - 📝 **Subtitle 429 fallback**: when subtitles are rate-limited the download retries without subtitles and still completes (message appends "no subtitles")
-- 🧩 **IM-agnostic**: the core `process_one(url, forced, send)` only needs a `send` callback, so any messenger can drive it
+- 📤 **Optional file send-back**: after downloading, the bot can send the file back into the chat — `off` (default) / `ask` (button after completion) / `always` (auto-send); a `发回` prefix enables it for one message; files above the cap (45 MB by default) stay on NAS with a notice
+- 🧩 **IM-agnostic**: the core `process_one(url, forced, send, send_back=None, upload=None)` only needs `send` plus an optional `upload` callback, so any messenger can drive it
 - 🔒 **Single-instance lock**: an fcntl lock prevents multiple processes from hitting `getUpdates` at once (409 Conflict / empty "downloading" list)
 - 🗂 **Menu UX**: main / files / stats menus with both buttons and commands
 
@@ -74,6 +75,13 @@ Every day we see YouTube, Bilibili, and news-site video links in Telegram / LINE
             │   ├─ language/   (YouTube)         │
             │   └─ youturb/    (other links)     │
             └────────────────────────────────────┘
+                          │
+                          │ upload(path, caption) (optional)
+                          ▼
+                 ┌────────────────────────┐
+                 │ IM send-back:          │
+                 │ send_video / document  │
+                 └────────────────────────┘
 ```
 
 ---
@@ -83,7 +91,7 @@ Every day we see YouTube, Bilibili, and news-site video links in Telegram / LINE
 ```
 autoDownload/
 ├── bot.py                 # Main program (Telegram implementation + core engine)
-├── verify_all.py          # 60-case end-to-end verification
+├── verify_all.py          # 77-case end-to-end verification (17 send-back logic checks)
 ├── install.sh             # Installer
 ├── restart.sh             # Safe restart (kills only the real python process)
 ├── yt-tg-bot.service      # systemd unit
@@ -128,6 +136,11 @@ ADMIN_IDS=          # empty = everyone; or comma-separated Telegram user IDs
 MAX_CONCURRENT=2
 FAILED_STORE=/opt/yt-tg-bot/failed.json
 LOCK_FILE=/run/yt-tg-bot.lock
+LOG_FILE=/var/log/yt-tg-bot.log
+# Send-back: off = disabled (default) / ask = offer a button after download / always = auto-send
+SEND_BACK_MODE=off
+# Per-file send-back cap in MB (Bot API hard limit 50; 0 = unlimited)
+SEND_BACK_MAX_MB=45
 ```
 
 ### 4. Start
@@ -147,6 +160,7 @@ Send a video link to the bot. Multiple links and playlists are supported.
 https://www.youtube.com/watch?v=xxxx
 指定 https://www.youtube.com/watch?v=yyyy   # force youturb
 language https://example.com/video.mp4       # force language
+发回 https://www.youtube.com/watch?v=zzzz    # send the file back after download
 ```
 
 ---
@@ -163,10 +177,11 @@ language https://example.com/video.mp4       # force language
 | `/retry` | Retry all failures |
 | `/clearfailed` | Clear failure log |
 | `/scan` | Scan incomplete downloads |
+| `/sendback` `/get` | List recent files and send one back; `/sendback keyword` searches by filename |
 | `/sys` | System status |
 | `/help` | Help |
 
-Menu buttons: `📊 Stats` `📁 Files` `📥 Downloading` `❌ Failed` `⚙️ System` `📥 Usage` `❓ Help`
+Menu buttons: `📊 Stats` `📁 Files` `📥 Downloading` `❌ Failed` `📤 Send back` `⚙️ System` `📥 Usage` `❓ Help`
 
 ---
 
@@ -179,6 +194,24 @@ Menu buttons: `📊 Stats` `📁 Files` `📥 Downloading` `❌ Failed` `⚙️ 
 | Prefix `指定` | force `youturb` |
 | Prefix `language` / `语言` | force `language` |
 | Prefix `youturb` / `youtube` / `yt` | force `youturb` |
+| Prefix `发回` / `回传` / `sendback` | force send-back for this message (stacks with routing prefixes) |
+| Prefix `不发回` / `不回传` / `nosend` | suppress send-back for this message (overrides `always`) |
+
+---
+
+## File send-back (optional)
+
+Files still land on the NAS; "send-back" simply **additionally** pushes the file through the bot into the current chat — handy for viewing or forwarding on your phone, never a replacement for NAS archival.
+
+- **Three modes** (`SEND_BACK_MODE`, default `off`):
+  - `off`: no automatic send-back (legacy behavior); add `发回` to opt in for one message.
+  - `ask`: after a successful download, sends a message with a **📤 Send back** button; the file is uploaded only when tapped.
+  - `always`: uploads the file to the chat automatically after download.
+- **Per-message override**: `发回` / `回传` / `sendback` forces it on; `不发回` / `不回传` / `nosend` forces it off. Example: `发回 指定 <YouTube URL>` = save to youturb and send back.
+- **Manual send-back of an existing file**: `/sendback` (or the `📤 Send back` menu button) lists the 10 most recent files as buttons; `/sendback keyword` fuzzy-matches filenames and sends back the newest match.
+- **Size cap**: the Telegram Bot API allows up to 50 MB per file; the default is 45 MB to leave headroom (`SEND_BACK_MAX_MB`). Over the cap → no upload, with a notice to pick it up from the NAS. `send_video` falls back to `send_document` if needed.
+- **Security**: button tokens are random, bound to `chat_id`, and expire after 1 hour; a different chat tapping the same button is rejected.
+- **Already-skipped (duplicate) files**: explicit `发回` works here too — no re-download, the existing file is simply sent back.
 
 ---
 
@@ -187,10 +220,13 @@ Menu buttons: `📊 Stats` `📁 Files` `📥 Downloading` `❌ Failed` `⚙️ 
 Core function signature:
 
 ```python
-async def process_one(url: str, forced: Optional[str], send: Callable) -> bool
+async def process_one(url: str, forced: Optional[str], send: Callable,
+                      send_back: Optional[bool] = None,
+                      upload: Optional[Callable] = None,
+                      chat_id: int = 0) -> bool
 ```
 
-`send(text, **kw)` is an async callable that delivers a message to your IM. Implement it once:
+`send(text, **kw)` is an async callable that delivers text to your IM; `upload(path, caption) -> (ok, note)` is an optional callback that delivers the file. Implement both for your IM:
 
 ```python
 # LINE Messaging API
@@ -202,13 +238,20 @@ async def send(text, **kw):
 async def send(text, **kw):
     await wecom.send_text(user_id, text)
     return None
+
+# Send-back example (LINE)
+async def upload(path, caption=""):
+    with open(path, "rb") as f:
+        await line_bot_api.push_message(user_id, ImageSendMessage(...))
+    return True, f"Sent back {path.name}"
 ```
 
 Then call it from your message handler:
 
 ```python
 urls = URL_RE.findall(text)
-await asyncio.gather(*(process_one(u, forced, send) for u in urls), return_exceptions=True)
+await asyncio.gather(*(process_one(u, forced, send, upload=upload, chat_id=chat_id)
+                       for u in urls), return_exceptions=True)
 ```
 
 `active_text()` / `failed_text()` / `failed_kb()` are IM-agnostic and can be reused as-is.
@@ -247,7 +290,9 @@ See [部署文档.md](./部署文档.md) for full ops details (Chinese).
 ```bash
 # run inside the container (after deployment)
 cd /opt/yt-tg-bot && python verify_all.py
-# expected: TOTAL 60  PASS 60  FAIL 0  RESULT ALL_PASS
+# expected: TOTAL 77  PASS 77  FAIL 0  RESULT ALL_PASS
+# Section L (17 send-back logic checks) also runs locally with a fake bot:
+#   python3 -c "import asyncio,verify_all; asyncio.run(verify_all.test_sendback())"
 ```
 
 The harness calls `purge_test_artifacts()` at startup and asserts "no test artifacts" at the end (the directories already contain real videos, so it cannot assert "only one file remains").
